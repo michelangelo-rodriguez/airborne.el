@@ -123,7 +123,7 @@ in use.  In BODY, `calls' returns the list of the logged command lines, and
              (store "settings.json" "{\"Aircraft\": \"Airbus A330-200\"}")
              ,@body)
          (dolist (name '("*AirBorne keys*" "*AirBorne guide*"
-                         "*AirBorne checklist*"))
+                         "*AirBorne checklist*" "*AirBorne flight*"))
            (when (get-buffer name)
              (kill-buffer name)))
          (delete-directory dir t)))))
@@ -404,8 +404,11 @@ in use.  In BODY, `calls' returns the list of the logged command lines, and
 (ert-deftest airborne-test-reload ()
   "Loading the module again forgets the keys already read."
   (let ((airborne--cache '(old)))
-    (load (locate-library "airborne") nil t)
-    (should-not airborne--cache)))
+    (load "airborne" nil t)
+    (should-not airborne--cache))
+  (let ((airborne--airports-cache '(old)))
+    (load "airborne" nil t)
+    (should-not airborne--airports-cache)))
 
 (ert-deftest airborne-test-search-again ()
   "Searching from the list keeps the aircraft of the list."
@@ -647,7 +650,11 @@ Fatto. Cabina pronta: F2 chiama.
 (ert-deftest airborne-test-texts ()
   "Every translation has all the texts of this module, once, and no others."
   (let ((texts (list ", then " "Without panel" "Done" "MFD, the MCDU"
-                     "keys not found for this aircraft")))
+                     "keys not found for this aircraft"
+                     "Departure: %s. %s." "Destination: %s. %s."
+                     " You have never landed there."
+                     "Runway with ILS: %d metres."
+                     "Distance: %d kilometres, about %d h %02d min, with %s.")))
     (dolist (row airborne--display-keys)
       (push (cadr row) texts))
     (pcase-dolist (`(,phase . ,items) airborne--checklists)
@@ -659,6 +666,267 @@ Fatto. Cabina pronta: F2 chiama.
     (pcase-dolist (`(,_language . ,translations) airborne--texts)
       (should (equal (sort (mapcar #'car translations) #'string<)
                      (sort (seq-uniq texts) #'string<))))))
+
+;;;; A random flight
+
+(defun airborne-test--airports (rows)
+  "Return a file of airports with ROWS.
+Each row is (CODE NAME TYPE LATITUDE LONGITUDE ELEVATION COUNTRY CITY AIRLINE),
+where LATITUDE and LONGITUDE are lists of four bytes."
+  (cl-flet ((text (string)
+              (let ((bytes (encode-coding-string string 'utf-8)))
+                (concat (unibyte-string (length bytes)) bytes))))
+    (apply
+     #'concat "AIRBAPT\0\2\0\0\0" (unibyte-string (length rows) 0 0 0)
+     (mapcar
+      (pcase-lambda (`(,code ,name ,type ,latitude ,longitude ,elevation
+                             ,country ,city ,airline))
+        (concat (text code) (text name) (unibyte-string type)
+                (apply #'unibyte-string latitude)
+                (apply #'unibyte-string longitude)
+                (if elevation (unibyte-string 1 0 0 0 0) (unibyte-string 0))
+                (text country) (text city) (unibyte-string airline)
+                (text "")))
+      rows))))
+
+(defconst airborne-test--world
+  ;; 0, 10, 20 and 40 degrees, and -10.
+  (let ((zero '(0 0 0 0)) (ten '(0 0 #x20 #x41)) (twenty '(0 0 #xa0 #x41))
+        (forty '(0 0 #x20 #x42)) (minus '(0 0 #x20 #xc1)))
+    `(("AAAA" "Alfa Airport" 2 ,zero ,zero t "AA" "Alfa" 1)
+      ("BBBB" "Città Airport" 2 ,zero ,ten nil "BB" "Beta" 1)
+      ("CCCC" "Charlie Airport" 2 ,zero ,minus t "CC" "Charlie" 1)
+      ("DDDD" "Delta Airport" 2 ,zero ,forty t "DD" "Delta" 1)
+      ;; Small, without airline flights, and without an ICAO code.
+      ("EEEE" "Echo Airport" 1 ,zero ,ten t "EE" "Echo" 1)
+      ("FFFF" "Fox Airport" 2 ,zero ,ten t "FF" "Fox" 0)
+      ("G-1" "Golf Airport" 2 ,zero ,twenty t "GG" "Golf" 1)))
+  "Airports of the false game, all on the equator.")
+
+(defun airborne-test--runway (metres &optional width surface no-ils)
+  "Return what the game prints for an airport with a runway of METRES.
+WIDTH is 45 metres and SURFACE is asphalt by default.  NO-ILS removes the
+ILS."
+  (format "9 aerodromes, 9 runways
+
+XXXX  Name
+  Tower     118.700
+  Large, City, XX, 4 m
+  09/27  %d × %d m, %s, lit
+    09   threshold 0.0, 0.0  course 090%s
+    27   threshold 0.0, 0.0  course 270
+" metres (or width 45) (or surface "ASP")
+          (if no-ils "" "  ILS 108.65 IXX 3.0°")))
+
+(defun airborne-test--outputs (runways)
+  "Return what the false game prints for each airport, as (CODE . OUTPUT).
+RUNWAYS is as in `airborne-test--with-world'."
+  (mapcar (lambda (row)
+            (or (assoc (car row) runways)
+                (cons (car row) (airborne-test--runway 4000))))
+          airborne-test--world))
+
+(defmacro airborne-test--with-world (runways &rest body)
+  "Run BODY with the false game and `airborne-test--world'.
+RUNWAYS is an alist (CODE . OUTPUT); the others have a runway of 4000 metres."
+  (declare (indent 1))
+  `(airborne-test--with-game airborne-test--both
+     (let ((airborne-airports-file (expand-file-name "airports" dir))
+           (airborne-logbook-file (expand-file-name "logbook.json" dir))
+           (airborne--airports-cache nil))
+       (let ((coding-system-for-write 'no-conversion))
+         (store "airports" (airborne-test--airports airborne-test--world)))
+       (pcase-dolist (`(,code . ,output) (airborne-test--outputs ,runways))
+         (store (concat "out-" code) output))
+       ,@body)))
+
+(defun airborne-test--destinations (duration &optional aircraft)
+  "Return the destinations drawn from AAAA in many flights of DURATION."
+  (let ((from (car (airborne--airports))))
+    (sort (seq-uniq
+           (cl-loop repeat 25
+                    for flight = (airborne--draw-flight
+                                  (or aircraft "Airbus A330-200") duration from)
+                    when flight collect (plist-get (plist-get flight :to) :code)))
+          #'string<)))
+
+(ert-deftest airborne-test-airports ()
+  "Only the large airports with airline flights and an ICAO code are read."
+  (airborne-test--with-world nil
+    (should (equal (mapcar (lambda (airport)
+                             (list (plist-get airport :code)
+                                   (plist-get airport :name)
+                                   (plist-get airport :latitude)
+                                   (plist-get airport :longitude)))
+                           (airborne--airports))
+                   '(("AAAA" "Alfa Airport" 0.0 0.0)
+                     ("BBBB" "Città Airport" 0.0 10.0)
+                     ("CCCC" "Charlie Airport" 0.0 -10.0)
+                     ("DDDD" "Delta Airport" 0.0 40.0))))
+    (should (< 1111 (apply #'airborne--distance
+                           (seq-take (airborne--airports) 2))
+               1113))))
+
+(ert-deftest airborne-test-airports-unknown-format ()
+  "A file in another format is refused, and never gives false airports."
+  (airborne-test--with-world nil
+    (let* ((good (airborne-test--airports airborne-test--world))
+           (coding-system-for-write 'no-conversion)
+           (version (copy-sequence good)))
+      (aset version 8 3)
+      (dolist (bad (list "" "x" version (substring good 0 -20)
+                         ;; A longer record: the next ones are out of place.
+                         (concat (substring good 0 40) "xx" (substring good 40))
+                         (airborne-test--airports nil)))
+        (store "airports" bad)
+        (setq airborne--airports-cache nil)
+        (should-error (airborne--airports) :type 'user-error)
+        (should-not airborne--airports-cache))
+      (delete-file airborne-airports-file)
+      (should-error (airborne--airports) :type 'user-error))))
+
+(ert-deftest airborne-test-airports-cache ()
+  "The airports are read again only when the file changes."
+  (airborne-test--with-world nil
+    (let ((airports (airborne--airports)))
+      (should (eq airports (airborne--airports)))
+      (set-file-times airborne-airports-file '(20000 0))
+      (should-not (eq airports (airborne--airports))))))
+
+(ert-deftest airborne-test-longest-runway ()
+  "A runway counts if it is paved, wide enough and, if needed, with an ILS."
+  (dolist (case `((,(airborne-test--runway 3000) 3000 3000)
+                  (,(airborne-test--runway 3000 45 "Concrete") 3000 3000)
+                  (,(airborne-test--runway 3000 30) 0 0)
+                  (,(airborne-test--runway 3000 45 "GRS") 0 0)
+                  (,(airborne-test--runway 3000 45 "ASP" t) 3000 0)
+                  ;; The longest one has no ILS.
+                  (,(concat (airborne-test--runway 3000)
+                            "  10/28  3500 × 60 m, CON\n"
+                            "    10   threshold 0.0, 0.0  course 100\n")
+                   3500 3000)
+                  ("" 0 0)))
+    (airborne-test--with-world `(("AAAA" . ,(car case)))
+      (let ((airport (car (airborne--airports))))
+        (should (equal case (list (car case)
+                                  (airborne--longest-runway airport nil)
+                                  (airborne--longest-runway airport t))))))))
+
+(ert-deftest airborne-test-visited ()
+  "The logbook tells the departures, and the destinations with a landing."
+  (airborne-test--with-world nil
+    (should-not (airborne--visited))
+    (store "logbook.json" "{\"Flights\": [
+ {\"from\": \"AAAA\", \"to\": \"BBBB\", \"landings\": 1, \"sectors\": null},
+ {\"from\": \"AAAA\", \"to\": \"CCCC\", \"landings\": 0},
+ {\"from\": \"EEEE\", \"to\": \"HHHH\", \"landings\": 1, \"sectors\": [
+  {\"from\": \"EEEE\", \"to\": \"GGGG\", \"landings\": 1},
+  {\"from\": \"GGGG\", \"to\": \"HHHH\", \"landings\": 0}]}]}")
+    (should (equal (sort (seq-uniq (airborne--visited)) #'string<)
+                   '("AAAA" "BBBB" "EEEE" "GGGG")))
+    (dolist (bad '("" "[]" "{}" "{\"Flights\": 3}"))
+      (store "logbook.json" bad)
+      (should-not (airborne--visited)))))
+
+(ert-deftest airborne-test-draw-flight ()
+  "The destination suits the duration, the aircraft and the logbook."
+  (airborne-test--with-world nil
+    (should (equal (airborne-test--destinations "short, up to 2 hours")
+                   '("BBBB" "CCCC")))
+    (should (equal (airborne-test--destinations "long, over 5 hours")
+                   '("DDDD")))
+    (should-not (airborne-test--destinations "medium, from 2 to 5 hours"))
+    ;; A landing leaves the others, unless there are no others.
+    (store "logbook.json" "{\"Flights\": [
+ {\"from\": \"DDDD\", \"to\": \"BBBB\", \"landings\": 1}]}")
+    (should (equal (airborne-test--destinations "short, up to 2 hours")
+                   '("CCCC")))
+    (should (equal (airborne-test--destinations "long, over 5 hours")
+                   '("DDDD")))
+    (should-error (airborne-test--destinations "short, up to 2 hours" "C172")
+                  :type 'user-error)
+    (should-error (airborne-test--destinations "eternal") :type 'user-error))
+  ;; The runway must suit the aircraft, and have an ILS.
+  (airborne-test--with-world `(("BBBB" . ,(airborne-test--runway 2700))
+                               ("CCCC" . ,(airborne-test--runway 4000 45 "ASP" t)))
+    (should (equal (airborne-test--destinations "short, up to 2 hours" "A330")
+                   '("BBBB")))
+    (should-not (airborne-test--destinations "short, up to 2 hours" "A380")))
+  ;; DDDD, at 4448 km, is too far only for this aircraft.
+  (airborne-test--with-world nil
+    (let ((airborne--requirements '(("A318" 1800 4000) ("A319" 1800 5000))))
+      (should-not (airborne-test--destinations "long, over 5 hours" "A318"))
+      (should (airborne-test--destinations "long, over 5 hours" "A319")))))
+
+(ert-deftest airborne-test-draw-departure ()
+  "A random departure has a runway long enough."
+  (airborne-test--with-world `(("AAAA" . ,(airborne-test--runway 1000))
+                               ("BBBB" . ,(airborne-test--runway 1000)))
+    ;; From CCCC and DDDD only the long flight between them is left.
+    (dotimes (_ 10)
+      (let ((flight (airborne--draw-flight "A330" "long, over 5 hours" nil)))
+        (should (equal (sort (list (plist-get (plist-get flight :from) :code)
+                                   (plist-get (plist-get flight :to) :code))
+                             #'string<)
+                       '("CCCC" "DDDD")))))))
+
+(ert-deftest airborne-test-random-flight ()
+  "The command describes the flight, copies the codes and draws again."
+  (airborne-test--with-world `(("CCCC" . ,(airborne-test--runway 1000)))
+    (save-window-excursion
+      (let (kill-ring interprogram-cut-function)
+        (airborne-random-flight "short, up to 2 hours" nil "AAAA")
+        (should (equal (buffer-string) "\
+Partenza: AAAA. Alfa Airport, AA.
+Destinazione: BBBB. Città Airport, Beta, BB. Non ci sei mai atterrato. \
+Pista con ILS: 4000 metri.
+Distanza: 1112 chilometri, circa 1 h 50 min, con Airbus A330-200.
+"))
+        (should buffer-read-only)
+        (dolist (codes '("AAAA" "BBBB" "AAAA BBBB"))
+          (call-interactively (key-binding (kbd "RET")))
+          (should (equal (car kill-ring) codes))
+          (forward-line 1))
+        (setq airborne-language "en")
+        (store "logbook.json" "{\"Flights\": [
+ {\"from\": \"AAAA\", \"to\": \"BBBB\", \"landings\": 1}]}")
+        (call-interactively (key-binding (kbd "g")))
+        (should (equal (buffer-string) "\
+Departure: AAAA. Alfa Airport, AA.
+Destination: BBBB. Città Airport, Beta, BB. Runway with ILS: 4000 metres.
+Distance: 1112 kilometres, about 1 h 50 min, with Airbus A330-200.
+"))
+        (should-error (airborne-random-flight "short, up to 2 hours" nil "ZZZZ")
+                      :type 'user-error)
+        (should-error (airborne-random-flight "medium, from 2 to 5 hours" nil
+                                              "AAAA")
+                      :type 'user-error)
+        (let ((airborne-program "/nonexistent/game"))
+          (should-error (airborne-random-flight "short, up to 2 hours")
+                        :type 'user-error))))))
+
+(ert-deftest airborne-test-random-flight-prompts ()
+  "Only a prefix argument asks for the aircraft and the departure."
+  (airborne-test--with-world nil
+    (let (prompts answers drawn)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (prompt &rest _) (push prompt prompts) (pop answers)))
+                ((symbol-function 'airborne--draw-flight)
+                 (lambda (&rest arguments) (setq drawn arguments) nil)))
+        (cl-flet ((run (prefix &rest texts)
+                    (setq prompts nil answers texts)
+                    (let ((current-prefix-arg prefix))
+                      (should-error (call-interactively #'airborne-random-flight)
+                                    :type 'user-error))
+                    (list (nth 0 drawn) (plist-get (nth 2 drawn) :code)
+                          (length prompts))))
+          (should (equal (run nil "long, over 5 hours")
+                         '("Airbus A330-200" nil 1)))
+          (should (equal (run '(4) "A350" "BBBB, Città Airport, Beta, BB"
+                              "long, over 5 hours")
+                         '("A350" "BBBB" 3)))
+          (should (equal (run '(4) "A350" "random" "long, over 5 hours")
+                         '("A350" nil 3))))))))
 
 ;;;; Problems
 

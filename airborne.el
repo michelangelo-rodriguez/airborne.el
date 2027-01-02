@@ -1,4 +1,4 @@
-;;; airborne.el --- Keys and checklists for the AirBorne flight simulator  -*- lexical-binding: t; -*-
+;;; airborne.el --- Keys, checklists and flights for AirBorne  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Michelangelo Rodriguez
 
@@ -39,6 +39,9 @@
 ;; `airborne-checklist' shows what to check in a phase of the flight, with
 ;; the keys of the aircraft.
 ;;
+;; `airborne-random-flight' draws a departure and a destination that suit
+;; the aircraft, preferring the destinations where you have never landed.
+;;
 ;; The lists come from the game itself, for the aircraft chosen in its
 ;; settings; with a prefix argument the commands ask for another one.
 ;; They are in the language of the system, if the game supports it, or in
@@ -50,11 +53,12 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
 
 (defgroup airborne nil
-  "Keys and checklists for the AirBorne flight simulator."
+  "Keys, checklists and flights for the AirBorne flight simulator."
   :group 'games)
 
 (defcustom airborne-program "/usr/lib/airborne/Airborne"
@@ -74,6 +78,16 @@ The file languages.json tells which languages the game supports.  The
 file of a language, if the game has downloaded it, translates the keys
 that the game still lists in English."
   :type 'directory
+  :group 'airborne)
+
+(defcustom airborne-airports-file "~/.config/airborne/data/world.airports"
+  "File where AirBorne keeps its airports."
+  :type 'file
+  :group 'airborne)
+
+(defcustom airborne-logbook-file "~/.config/airborne/logbook.json"
+  "File where AirBorne keeps the logbook of your flights."
+  :type 'file
   :group 'airborne)
 
 (defcustom airborne-language 'locale
@@ -132,6 +146,13 @@ the key on the right of L.")
   '(("it"
      ;; Lists.
      (", then " . ", poi ")
+     ;; Random flight.
+     ("Departure: %s. %s." . "Partenza: %s. %s.")
+     ("Destination: %s. %s." . "Destinazione: %s. %s.")
+     (" You have never landed there." . " Non ci sei mai atterrato.")
+     ("Runway with ILS: %d metres." . "Pista con ILS: %d metri.")
+     ("Distance: %d kilometres, about %d h %02d min, with %s."
+      . "Distanza: %d chilometri, circa %d h %02d min, con %s.")
      ("Without panel" . "Senza pannello")
      ("Done" . "Fatto")
      ("keys not found for this aircraft" . "tasti non trovati per questo aereo")
@@ -1235,6 +1256,321 @@ line, \\[airborne-search-again] searches, \\[quit-window] leaves the guide."
     (org-cycle-overview)
     (goto-char (point-min))
     (message "%s guide, %d keys" aircraft (length entries))))
+
+;;;; A random flight
+
+(defconst airborne--requirements
+  '(("A318" 1800 5000) ("A319" 1900 5500) ("A320" 2200 5000)
+    ("A321" 2500 5000) ("A330" 2600 11000) ("A350" 2800 14000)
+    ("A380" 3000 14000))
+  "What a random flight needs, as (AIRCRAFT METRES KILOMETRES).
+METRES is the length of the runways and KILOMETRES the longest distance.
+They are prudent round figures, not data of the game.")
+
+(defconst airborne--runway-width 45
+  "Least width in metres of the runways of a random flight.")
+
+(defconst airborne--durations
+  '(("short, up to 2 hours" 300 1200)
+    ("medium, from 2 to 5 hours" 1200 3700)
+    ("long, over 5 hours" 3700 nil))
+  "Durations of a random flight, as (NAME FROM TO), in kilometres.
+If TO is nil, only the aircraft limits the distance.")
+
+(defvar airborne--airports-cache nil
+  "Airports read last, as ((FILE . TIME) . AIRPORTS).")
+
+;; As for `airborne--cache'.
+(setq airborne--airports-cache nil)
+
+(defun airborne--decode-float (data position)
+  "Return the little-endian single float at POSITION in the string DATA."
+  (let* ((high (aref data (+ position 3)))
+         (middle (aref data (+ position 2)))
+         (exponent (logior (ash (logand high 127) 1) (ash middle -7)))
+         (fraction (logior (ash (logand middle 127) 16)
+                           (ash (aref data (1+ position)) 8)
+                           (aref data position))))
+    (if (zerop exponent)
+        0.0
+      (* (if (< high 128) 1 -1)
+         (ldexp (+ 1 (/ fraction 8388608.0)) (- exponent 127))))))
+
+(defun airborne--parse-airports (data)
+  "Return the large airports with airline flights in the unibyte string DATA.
+Each one is a plist with :code, :name, :city, :country, :latitude and
+:longitude.  Signal an error if DATA is not in the format known here."
+  ;; The magic number, the version, and the number of airports.  Each one
+  ;; has code, name, type (2 is large), latitude, longitude, elevation after
+  ;; a byte that tells if there is one, country, city, a byte for the
+  ;; airline flights, and IATA code.  The runways follow, but the game itself
+  ;; reads those.
+  (unless (string-prefix-p "AIRBAPT\0\2\0\0\0" data)
+    (error "Unknown format"))
+  (let ((position 16)
+        airports)
+    (cl-flet ((byte () (prog1 (aref data position) (cl-incf position)))
+              (text () (let ((length (aref data position)))
+                         ;; Longer texts would have a length of two bytes.
+                         (when (> length 127) (error "Unknown format"))
+                         (prog1 (substring data (1+ position)
+                                           (+ position 1 length))
+                           (cl-incf position (1+ length))))))
+      (dotimes (_ (logior (aref data 12) (ash (aref data 13) 8)
+                          (ash (aref data 14) 16) (ash (aref data 15) 24)))
+        (let* ((code (text)) (name (text)) (type (byte)) (place position)
+               (_ (cl-incf position 8))
+               (_ (pcase (byte)
+                    (0) (1 (cl-incf position 4)) (_ (error "Unknown format"))))
+               (country (text)) (city (text)) (airline (byte)))
+          (text)
+          (when (> airline 1) (error "Unknown format"))
+          (when (and (= type 2) (= airline 1)
+                     (string-match-p "\\`[A-Z]\\{4\\}\\'" code))
+            (let ((latitude (airborne--decode-float data place))
+                  (longitude (airborne--decode-float data (+ place 4))))
+              (unless (and (<= -90 latitude 90) (<= -180 longitude 180))
+                (error "Unknown format"))
+              (push (list :code code
+                          :name (decode-coding-string name 'utf-8)
+                          :city (decode-coding-string city 'utf-8)
+                          :country country
+                          :latitude latitude :longitude longitude)
+                    airports))))))
+    (or (nreverse airports) (error "No airports"))))
+
+(defun airborne--airports ()
+  "Return the airports of the game fit for a random flight, reading them once."
+  (let* ((file (expand-file-name airborne-airports-file))
+         (identity (cons file (file-attribute-modification-time
+                               (file-attributes file)))))
+    (unless (file-readable-p file)
+      (user-error "Cannot find the airports of AirBorne in %s" file))
+    (unless (equal identity (car airborne--airports-cache))
+      (setq airborne--airports-cache
+            (cons identity
+                  (condition-case nil
+                      (airborne--parse-airports
+                       (with-temp-buffer
+                         (set-buffer-multibyte nil)
+                         (insert-file-contents-literally file)
+                         (buffer-string)))
+                    (error
+                     (user-error "This version of AirBorne keeps its airports \
+in a format that airborne.el does not know"))))))
+    (cdr airborne--airports-cache)))
+
+(defun airborne--distance (from to)
+  "Return the distance in kilometres between the airports FROM and TO."
+  (let* ((from-latitude (degrees-to-radians (plist-get from :latitude)))
+         (to-latitude (degrees-to-radians (plist-get to :latitude)))
+         (longitudes (degrees-to-radians (- (plist-get to :longitude)
+                                            (plist-get from :longitude))))
+         (a (+ (expt (sin (/ (- to-latitude from-latitude) 2)) 2)
+               (* (cos from-latitude) (cos to-latitude)
+                  (expt (sin (/ longitudes 2)) 2)))))
+    (* 12742 (asin (sqrt (min 1.0 a))))))
+
+(defun airborne--longest-runway (airport ils)
+  "Ask the game for the runways of AIRPORT, and return the length of the longest.
+Count only the paved ones, wide enough and, if ILS is non-nil, with an ILS.
+Return 0 if there are none."
+  (with-temp-buffer
+    ;; As in `airborne--ask-keys', the first arguments must stay these.
+    (let ((coding-system-for-read 'utf-8-unix)
+          (longest 0))
+      (when (eql 0 (call-process airborne-program nil '(t nil) nil
+                                 "airports" "show"
+                                 (expand-file-name airborne-airports-file)
+                                 (plist-get airport :code)))
+        (goto-char (point-min))
+        (while (re-search-forward
+                "^  \\S-+ +\\([0-9]+\\) × \\([0-9]+\\) m, \\([^,\n]*\\).*\n\
+\\(\\(?:    .*\n?\\)*\\)"
+                nil t)
+          (let ((metres (string-to-number (match-string 1)))
+                (width (string-to-number (match-string 2)))
+                (surface (match-string 3))
+                (ends (match-string 4))
+                (case-fold-search t))
+            (when (and (>= width airborne--runway-width)
+                       (string-match-p "asp\\|con\\|bit\\|pem\\|paved\\|hard"
+                                       surface)
+                       (or (not ils) (string-search " ILS " ends)))
+              (setq longest (max longest metres))))))
+      longest)))
+
+(defun airborne--visited ()
+  "Return the codes of the airports in the logbook of the game.
+They are those of the departures, and of the destinations with a landing."
+  (let ((logbook (airborne--read-json airborne-logbook-file))
+        codes)
+    (ignore-errors
+      (seq-doseq (flight (gethash "Flights" logbook))
+        (let ((sectors (gethash "sectors" flight)))
+          (seq-doseq (leg (if (and (vectorp sectors) (length> sectors 0))
+                              sectors
+                            (list flight)))
+            (push (gethash "from" leg) codes)
+            (when (> (gethash "landings" leg 0) 0)
+              (push (gethash "to" leg) codes))))))
+    codes))
+
+(defun airborne--shuffle (list)
+  "Return the elements of LIST in random order."
+  (mapcar #'cdr (sort (mapcar (lambda (element) (cons (random) element)) list)
+                      (lambda (a b) (< (car a) (car b))))))
+
+(defun airborne--draw-flight (aircraft duration departure)
+  "Draw a flight for AIRCRAFT, as a plist, or return nil if there is none.
+DURATION is a name in `airborne--durations'.  DEPARTURE is an airport, or
+nil to draw it too.  The plist has :from, :to, :distance, :runway, the length
+of the runway at the destination, and :new, non-nil if the logbook has no
+landing there."
+  (pcase-let* ((`(,_ ,metres ,range)
+                (or (seq-find (lambda (row) (string-search (car row) aircraft))
+                              airborne--requirements)
+                    (user-error "No random flights for %s: \
+choose another aircraft with a prefix argument" aircraft)))
+               (`(,_ ,least ,most)
+                (or (assoc duration airborne--durations)
+                    (user-error "No duration \"%s\"" duration)))
+               (most (min range (or most range)))
+               (airports (airborne--airports))
+               (visited (airborne--visited)))
+    (catch 'flight
+      (dolist (from (if departure
+                        (list departure)
+                      (seq-take (airborne--shuffle airports) 50)))
+        (when (or departure
+                  (>= (airborne--longest-runway from nil) metres))
+          (let* ((near (seq-filter
+                        (lambda (to)
+                          (<= least (airborne--distance from to) most))
+                        airports))
+                 (old (lambda (to) (member (plist-get to :code) visited))))
+            ;; Asking for the runways takes time: do not ask for all.
+            (dolist (to (seq-take
+                         (append (airborne--shuffle (seq-remove old near))
+                                 (airborne--shuffle (seq-filter old near)))
+                         100))
+              (let ((runway (airborne--longest-runway to t)))
+                (when (>= runway metres)
+                  (throw 'flight
+                         (list :from from :to to :runway runway
+                               :distance (airborne--distance from to)
+                               :new (not (funcall old to))))))))))
+      nil)))
+
+(defun airborne--airport-name (airport)
+  "Return the name of AIRPORT, with its city and the code of its country."
+  (let ((name (plist-get airport :name))
+        (city (plist-get airport :city)))
+    (string-join (append (list name)
+                         (unless (string-search city name) (list city))
+                         (list (plist-get airport :country)))
+                 ", ")))
+
+(defun airborne--insert-flight (flight aircraft language)
+  "Insert the lines that describe FLIGHT with AIRCRAFT in LANGUAGE.
+FLIGHT is as in `airborne--draw-flight'."
+  (let* ((from (plist-get flight :from))
+         (to (plist-get flight :to))
+         (distance (plist-get flight :distance))
+         ;; Half an hour more than in cruise, rounded to ten minutes.
+         (minutes (* 10 (round (+ 30 (* 60 (/ distance 830.0))) 10))))
+    (cl-flet ((line (codes text &rest arguments)
+                (insert (propertize (apply #'format
+                                           (airborne--text text language)
+                                           arguments)
+                                    'airborne-keys codes))))
+      (line (plist-get from :code) "Departure: %s. %s."
+            (plist-get from :code) (airborne--airport-name from))
+      (insert "\n")
+      (line (plist-get to :code) "Destination: %s. %s."
+            (plist-get to :code) (airborne--airport-name to))
+      (when (plist-get flight :new)
+        (line (plist-get to :code) " You have never landed there."))
+      (insert " ")
+      (line (plist-get to :code) "Runway with ILS: %d metres."
+            (plist-get flight :runway))
+      (insert "\n")
+      (line (concat (plist-get from :code) " " (plist-get to :code))
+            "Distance: %d kilometres, about %d h %02d min, with %s."
+            (round distance) (/ minutes 60) (% minutes 60) aircraft)
+      (insert "\n"))))
+
+(defvar-local airborne--flight nil
+  "Arguments of `airborne-random-flight' for the current buffer.")
+
+(defvar-keymap airborne-flight-mode-map
+  :doc "Keymap of `airborne-flight-mode'."
+  :parent airborne-keys-mode-map
+  "g" #'airborne-flight-again)
+
+(define-derived-mode airborne-flight-mode airborne-keys-mode "AirBorne flight"
+  "Major mode for a random AirBorne flight.")
+
+(defun airborne-flight-again ()
+  "Draw another flight, with the same choices."
+  (interactive nil airborne-flight-mode)
+  (apply #'airborne-random-flight airborne--flight))
+
+(defun airborne--read-departure ()
+  "Read a departure and return its code, or nil for a random one."
+  (let* ((completion-ignore-case t)
+         (choices (mapcar (lambda (airport)
+                            (cons (format "%s, %s" (plist-get airport :code)
+                                          (airborne--airport-name airport))
+                                  (plist-get airport :code)))
+                          (airborne--airports)))
+         (answer (completing-read "Departure (empty for a random one): "
+                                  (cons '("random") choices) nil t
+                                  nil nil "random")))
+    (cdr (assoc answer choices))))
+
+;;;###autoload
+(defun airborne-random-flight (duration &optional aircraft departure)
+  "Draw a flight between two large airports, fit for the aircraft.
+DURATION is a name in `airborne--durations'.  The runways are long enough,
+the destination has an ILS and, if possible, you have never landed there.
+AIRCRAFT is the aircraft chosen in the game.  A prefix argument asks for
+another one, and for DEPARTURE, the code of an airport, which is otherwise
+random; its runways are then not checked.
+
+This command does not change the settings of the game.  In its buffer,
+\\<airborne-flight-mode-map>\\[airborne-copy-keys] copies the code of the \
+airport on the line, \\[airborne-flight-again] draws another flight."
+  (interactive
+   (let ((aircraft (airborne--read-aircraft))
+         (departure (and current-prefix-arg (airborne--read-departure)))
+         (completion-ignore-case t))
+     (list (completing-read "Duration: " airborne--durations nil t
+                            nil nil (caar airborne--durations))
+           aircraft departure)))
+  (unless (file-executable-p airborne-program)
+    (user-error "Cannot find AirBorne in %s" airborne-program))
+  (let* ((aircraft (or aircraft (airborne--current-aircraft)))
+         (from (and departure
+                    (or (seq-find (lambda (airport)
+                                    (equal (plist-get airport :code) departure))
+                                  (airborne--airports))
+                        (user-error "No large airport \"%s\"" departure))))
+         (flight (or (airborne--draw-flight aircraft duration from)
+                     (user-error "No flight found for %s" aircraft)))
+         (language (airborne--language)))
+    (pop-to-buffer-same-window "*AirBorne flight*")
+    (airborne-flight-mode)
+    (setq airborne--aircraft aircraft
+          airborne--flight (list duration aircraft departure))
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (airborne--insert-flight flight aircraft language))
+    (goto-char (point-min))
+    (message "%s" (string-join (split-string (buffer-substring-no-properties
+                                              (point-min) (point-max))
+                                             "\n" t)
+                               " "))))
 
 (provide 'airborne)
 

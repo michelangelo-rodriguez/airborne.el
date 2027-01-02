@@ -1,6 +1,6 @@
 # airborne.el
 
-Keys and checklists for the [AirBorne](https://app-suite.eu/airborne/help/)
+Keys, checklists and random flights for the [AirBorne](https://app-suite.eu/airborne/help/)
 flight simulator, in Emacs.
 
 AirBorne is played with the keyboard and by ear, and most of its keys work only
@@ -20,10 +20,11 @@ This is an independent project, not part of AirBorne.
 - AirBorne. The package was tested on GNU/Linux, with AirBorne 1.0.1 beta 14. It
   expects the program in `/usr/lib/airborne/Airborne` and its files in
   `~/.config/airborne/`. If yours are elsewhere, set `airborne-program`,
-  `airborne-settings-file` and `airborne-translations-directory`.
+  `airborne-settings-file`, `airborne-translations-directory`,
+  `airborne-airports-file` and `airborne-logbook-file`.
 
-The package never starts a flight: it only asks the game to print its list of
-keys.
+The package never starts a flight or changes the settings of the game: it only
+asks the game to print its keys and the runways of its airports.
 
 ## Installation
 
@@ -40,6 +41,7 @@ Emacs:
 (autoload 'airborne-describe-key "airborne" nil t)
 (autoload 'airborne-guide "airborne" nil t)
 (autoload 'airborne-checklist "airborne" nil t)
+(autoload 'airborne-random-flight "airborne" nil t)
 (autoload 'airborne-set-language "airborne" nil t)
 ```
 
@@ -65,22 +67,49 @@ type its name and press Enter.
   flight, from before engine start to the stand, with the keys that read or
   change each thing. It is a reminder: it does not know the state of the
   aircraft, and does not replace the checklists of the game.
+- `M-x airborne-random-flight` asks for a duration and draws a departure and a
+  destination: see [Random flights](#random-flights).
 - `M-x airborne-set-language` chooses the language, and saves the choice.
 
-The commands that show keys use the aircraft chosen in the settings of the game,
-or the A320 if those settings cannot be read. To choose another one, press `C-u`
-before `M-x`. The supported aircraft are the A318, A319, A320, A321, A330, A350
-and A380: the game has no list of keys for the others.
+The commands that need an aircraft use the one chosen in the settings of the
+game, or the A320 if those settings cannot be read. To choose another one, press
+`C-u` before `M-x`. The supported aircraft are the A318, A319, A320, A321, A330,
+A350 and A380: the game has no list of keys for the others.
 
 In the buffers that these commands open, `RET` copies the keys of the line, `s`
 searches, `k` describes a key of the same aircraft and `q` quits. In a checklist,
 `SPC` marks a line as done and goes to the next one to do, or removes the mark
 from a line already done, and `c` changes phase.
 
+## Random flights
+
+`M-x airborne-random-flight` draws a flight that suits the aircraft:
+
+- both airports are large and have airline flights;
+- the runways are paved, at least 45 metres wide and long enough;
+- the destination has an ILS on such a runway;
+- the distance suits the duration you chose and the range of the aircraft;
+- if possible, you have never landed at the destination, according to the logbook
+  of the game.
+
+The lengths and the ranges are prudent round figures in `airborne--requirements`,
+not a flight plan. The command does not look at the weather, the fuel or the
+weight.
+
+With `C-u` it also asks for the departure. Its runways are not checked, since you
+chose it.
+
+In the buffer of the flight, `RET` copies the code of the airport on the line, or
+both codes on the line of the distance, and `g` draws another flight. The command
+does not enter the flight in the game: type the codes there yourself.
+
+The airports come from a file of the game whose format is not documented. If a new
+version changes it, the command stops with a message; please open an issue.
+
 ## Languages
 
-The prompts and the messages are in English. The keys and the checklists follow
-`airborne-language`:
+The prompts and the messages are in English. The keys, the checklists and the
+random flights follow `airborne-language`:
 
 - `locale`, the default, is the language of the system;
 - a code such as `"it"` is that language.
@@ -89,11 +118,11 @@ If the game does not support the language, the package uses English. Most names
 and descriptions of the keys come from the translations of the game, so some of
 them can still be in English.
 
-The checklists and the descriptions of the MCDU and MFD keys are part of this
-package. They are in English and Italian; with any other language they appear in
-English. To add a language, copy the Italian list in `airborne--texts`, in
-`airborne.el`, change its language code and translate it. `make test` reports
-anything that is missing.
+The checklists, the random flights and the descriptions of the MCDU and MFD keys
+are part of this package. They are in English and Italian; with any other
+language they appear in English. To add a language, copy the Italian list in
+`airborne--texts`, in `airborne.el`, change its language code and translate it.
+`make test` reports anything that is missing.
 
 ## Keyboards
 
